@@ -72,6 +72,19 @@ def order_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
+def screen_size() -> tuple[int, int] | None:
+    """Best-effort desktop resolution via stdlib tkinter; None if unavailable."""
+    try:
+        import tkinter
+        root = tkinter.Tk()
+        root.withdraw()
+        size = (root.winfo_screenwidth(), root.winfo_screenheight())
+        root.destroy()
+        return size
+    except Exception:
+        return None
+
+
 class App:
     def __init__(self, image: np.ndarray, name: str, args: argparse.Namespace):
         self.img = image
@@ -81,7 +94,14 @@ class App:
 
         # Fit the scan into a sensible window. All per-frame drawing happens at
         # this (small) display resolution, never at full scan resolution.
-        self.scale = min(1.0, args.max_display / max(self.W, self.H))
+        # Cap each dimension by --max-display AND by 90% of the screen so the
+        # window never spills off-screen.
+        limit_w = limit_h = float(args.max_display)
+        screen = getattr(args, "screen", None)
+        if screen:
+            limit_w = min(limit_w, 0.9 * screen[0])
+            limit_h = min(limit_h, 0.9 * screen[1])
+        self.scale = min(1.0, limit_w / self.W, limit_h / self.H)
         self.disp_w = int(round(self.W * self.scale))
         self.disp_h = int(round(self.H * self.scale))
         self.disp_base = cv2.resize(
@@ -229,6 +249,7 @@ class App:
     def export(self, out_dir: Path) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         n = 0
+        idx = 0  # advances to the next free filename; never overwrites prior runs
         for det in self.detections:
             if not det["accepted"]:
                 continue
@@ -248,9 +269,15 @@ class App:
             )
             M = cv2.getPerspectiveTransform(rect, dst)
             crop = cv2.warpPerspective(self.img, M, (out_w, out_h))
-            n += 1
-            path = out_dir / f"{self.name}_{n:02d}.png"
+            # Pick the next filename that does not already exist, so re-running
+            # adds to the output directory instead of clobbering earlier crops.
+            while True:
+                idx += 1
+                path = out_dir / f"{self.name}_{idx:02d}.png"
+                if not path.exists():
+                    break
             cv2.imwrite(str(path), crop)
+            n += 1
             print(f"  wrote {path}  ({out_w}x{out_h})")
         return n
 
@@ -375,8 +402,9 @@ class App:
     # -- main loop ------------------------------------------------------------
     def run(self, out_dir: Path) -> None:
         cv2.namedWindow(self.win, cv2.WINDOW_AUTOSIZE)
+        cv2.moveWindow(self.win, 20, 20)
         cv2.setMouseCallback(self.win, self.on_mouse)
-        print(f"\n=== {self.name} ({self.W}x{self.H}) ===")
+        print(f"\n=== {self.name} ({self.W}x{self.H}) ({self.disp_w}x{self.disp_h} window) ===")
 
         while True:
             cv2.imshow(self.win, self.render())
@@ -462,6 +490,7 @@ def main() -> int:
     ap.add_argument("--max-display", type=int, default=1400,
                     help="max window dimension in pixels (default 1400)")
     args = ap.parse_args()
+    args.screen = screen_size()  # cap window to the desktop
 
     files = gather_inputs(args.inputs)
     if not files:
