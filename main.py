@@ -21,6 +21,9 @@ Workflow (one scan at a time):
               just has to enclose the photo plus a little background margin.
   2. BACKGD - click a few representative background pixels. A live mask preview
               shows what is considered background; tune the tolerance with +/-.
+              Press 'x' to (optionally) draw cut rectangles: thin separators
+              between photos that touch, forced to background so a merged blob
+              splits into separate photos.
   3. REVIEW - the tool fits the true (possibly rotated) rectangle of each photo
               inside its box. Click a result to toggle accept/reject. Press
               Enter to export accepted crops, Esc to skip the scan.
@@ -42,7 +45,7 @@ import numpy as np
 # ----------------------------------------------------------------------------
 # States
 # ----------------------------------------------------------------------------
-DRAW, BACKGD, REVIEW = "DRAW", "BACKGD", "REVIEW"
+DRAW, BACKGD, CUT, REVIEW = "DRAW", "BACKGD", "CUT", "REVIEW"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 
@@ -52,6 +55,7 @@ C_BOX_LIVE = (0, 255, 255)   # box being dragged
 C_ACCEPT = (0, 230, 0)       # accepted detection (green)
 C_REJECT = (0, 0, 235)       # rejected detection (red)
 C_SAMPLE = (255, 120, 0)     # background sample markers
+C_CUT = (255, 0, 255)        # cut rectangles (forced background / separators)
 C_TEXT = (255, 255, 255)
 C_TEXT_BG = (0, 0, 0)
 
@@ -110,6 +114,10 @@ class App:
 
         self.state = DRAW
         self.boxes: list[tuple[int, int, int, int]] = []   # (x0,y0,x1,y1) image coords
+        # cut rectangles: regions forced to background, drawn between touching
+        # photos to split a merged foreground blob into separate photos.
+        self.cuts: list[tuple[int, int, int, int]] = []
+        self._cuts_mask: np.ndarray | None = None  # full-res, built at detection
         # background samples: (ix, iy, bgr_color)
         self.bg_samples: list[tuple[int, int, np.ndarray]] = []
         self.tol = float(args.tol)
@@ -136,6 +144,11 @@ class App:
     def invalidate(self) -> None:
         """Mark the cached scene as needing a rebuild."""
         self._scene_dirty = True
+
+    def _adjust_tol(self, delta: float) -> None:
+        """Change the background color tolerance and refresh the masks."""
+        self.tol = max(0.0, self.tol + delta)
+        self._mask_dirty = self._preview_dirty = True
 
     # -- coordinate helpers ---------------------------------------------------
     def to_img(self, x: int, y: int) -> tuple[int, int]:
@@ -210,6 +223,12 @@ class App:
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel)
 
+        # Carve user-drawn cut rectangles out of the foreground AFTER morphology,
+        # so a deliberately thin separator between touching photos is not closed
+        # back up by the morphological close above.
+        if self._cuts_mask is not None:
+            fg[self._cuts_mask[ry0:ry1, rx0:rx1] > 0] = 0
+
         cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
             return None
@@ -236,7 +255,19 @@ class App:
         quad[:, 1] += ry0
         return order_points(quad)
 
+    def cuts_mask(self) -> np.ndarray | None:
+        """Full-resolution mask of the cut rectangles (255 = forced background)."""
+        if not self.cuts:
+            return None
+        mask = np.zeros((self.H, self.W), np.uint8)
+        for (x0, y0, x1, y1) in self.cuts:
+            x0, x1 = sorted((x0, x1))
+            y0, y1 = sorted((y0, y1))
+            mask[y0:y1, x0:x1] = 255
+        return mask
+
     def run_detection(self) -> None:
+        self._cuts_mask = self.cuts_mask()
         self.detections = []
         for b in self.boxes:
             quad = self.refine_box(b)
@@ -283,7 +314,10 @@ class App:
 
     # -- mouse ----------------------------------------------------------------
     def on_mouse(self, event, x, y, flags, _param):
-        if self.state == DRAW:
+        # DRAW and CUT share the same drag-a-rectangle gesture; the only
+        # difference is which list the finished rectangle lands in. CUT requires
+        # a minimal width OR height (so a deliberately thin separator is valid).
+        if self.state in (DRAW, CUT):
             if event == cv2.EVENT_LBUTTONDOWN:
                 self.dragging = True
                 self.drag_start = (x, y)
@@ -294,9 +328,14 @@ class App:
                 self.dragging = False
                 x0, y0 = self.to_img(*self.drag_start)
                 x1, y1 = self.to_img(x, y)
-                if abs(x1 - x0) > 6 and abs(y1 - y0) > 6:
-                    self.boxes.append((x0, y0, x1, y1))
-                    self.invalidate()
+                if self.state == DRAW:
+                    if abs(x1 - x0) > 6 and abs(y1 - y0) > 6:
+                        self.boxes.append((x0, y0, x1, y1))
+                        self.invalidate()
+                else:  # CUT: a thin sliver is fine, just needs some extent
+                    if abs(x1 - x0) > 2 and abs(y1 - y0) > 2:
+                        self.cuts.append((x0, y0, x1, y1))
+                        self.invalidate()
 
         elif self.state == BACKGD:
             if event == cv2.EVENT_LBUTTONDOWN:
@@ -331,7 +370,8 @@ class App:
         """
         scene = self.disp_base.copy()
 
-        if self.state == BACKGD:
+        # Background mask preview + sample markers (when sampling or cutting).
+        if self.state in (BACKGD, CUT):
             mask_disp = self.preview_mask()
             if mask_disp is not None:
                 sel = mask_disp > 0
@@ -343,7 +383,16 @@ class App:
                 cv2.drawMarker(scene, (dx, dy), C_SAMPLE, cv2.MARKER_CROSS, 14, 2)
                 cv2.circle(scene, (dx, dy), 5, C_SAMPLE, 1, cv2.LINE_AA)
 
-        if self.state in (DRAW, BACKGD):
+        # Cut rectangles (forced-background separators): translucent fill + edge.
+        if self.state in (DRAW, BACKGD, CUT) and self.cuts:
+            overlay = scene.copy()
+            for (x0, y0, x1, y1) in self.cuts:
+                cv2.rectangle(overlay, self.to_disp(x0, y0), self.to_disp(x1, y1), C_CUT, -1)
+            scene = cv2.addWeighted(overlay, 0.4, scene, 0.6, 0)
+            for (x0, y0, x1, y1) in self.cuts:
+                cv2.rectangle(scene, self.to_disp(x0, y0), self.to_disp(x1, y1), C_CUT, 1)
+
+        if self.state in (DRAW, BACKGD, CUT):
             for (x0, y0, x1, y1) in self.boxes:
                 cv2.rectangle(scene, self.to_disp(x0, y0), self.to_disp(x1, y1), C_BOX, 2)
 
@@ -365,8 +414,9 @@ class App:
         disp = self._scene.copy()  # small display-res copy; cheap per frame
 
         # Transient overlay: the rubber-band rectangle while dragging.
-        if self.state == DRAW and self.dragging:
-            cv2.rectangle(disp, self.drag_start, self.drag_cur, C_BOX_LIVE, 2)
+        if self.dragging and self.state in (DRAW, CUT):
+            color = C_BOX_LIVE if self.state == DRAW else C_CUT
+            cv2.rectangle(disp, self.drag_start, self.drag_cur, color, 2)
 
         self._draw_hud(disp)
         return disp
@@ -382,7 +432,13 @@ class App:
             lines = [
                 f"[BACKGROUND]  samples: {len(self.bg_samples)}   tolerance: {self.tol:.0f}",
                 "Click a few background spots. Blue = detected background.",
-                "+/-: tolerance   u: undo sample   b: back to draw   Enter: detect   Esc: skip",
+                "+/-: tolerance  u: undo sample  x: cut/separate  b: draw  Enter: detect  Esc: skip",
+            ]
+        elif self.state == CUT:
+            lines = [
+                f"[CUT]  separators: {len(self.cuts)}",
+                "Drag a thin rectangle between touching photos to force it to background.",
+                "u: undo last   c: clear   b: back to background   Enter: detect   Esc: skip",
             ]
         else:
             ok = sum(d["accepted"] for d in self.detections)
@@ -401,7 +457,9 @@ class App:
 
     # -- main loop ------------------------------------------------------------
     def run(self, out_dir: Path) -> None:
-        cv2.namedWindow(self.win, cv2.WINDOW_AUTOSIZE)
+        # WINDOW_GUI_NORMAL drops the Qt toolbar/status bar (zoom, pan, save,
+        # resize widgets) that the expanded GUI adds; we don't need any of it.
+        cv2.namedWindow(self.win, cv2.WINDOW_AUTOSIZE | cv2.WINDOW_GUI_NORMAL)
         cv2.moveWindow(self.win, 20, 20)
         cv2.setMouseCallback(self.win, self.on_mouse)
         print(f"\n=== {self.name} ({self.W}x{self.H}) ({self.disp_w}x{self.disp_h} window) ===")
@@ -436,16 +494,33 @@ class App:
 
             elif self.state == BACKGD:
                 if key in (ord("+"), ord("=")):
-                    self.tol += 5
-                    self._mask_dirty = self._preview_dirty = True
+                    self._adjust_tol(+5)
                 elif key in (ord("-"), ord("_")):
-                    self.tol = max(0, self.tol - 5)
-                    self._mask_dirty = self._preview_dirty = True
+                    self._adjust_tol(-5)
+                elif key == ord("]"):
+                    self._adjust_tol(+25)
+                elif key == ord("["):
+                    self._adjust_tol(-25)
                 elif key == ord("u") and self.bg_samples:
                     self.bg_samples.pop()
                     self._mask_dirty = self._preview_dirty = True
+                elif key == ord("x"):
+                    self.state = CUT
                 elif key == ord("b"):
                     self.state = DRAW
+                elif key in (13, 10):
+                    if self.bg_samples:
+                        self.run_detection()
+                    else:
+                        print("  click at least one background pixel first.")
+
+            elif self.state == CUT:
+                if key == ord("u") and self.cuts:
+                    self.cuts.pop()
+                elif key == ord("c"):
+                    self.cuts.clear()
+                elif key == ord("b"):
+                    self.state = BACKGD
                 elif key in (13, 10):
                     if self.bg_samples:
                         self.run_detection()
@@ -455,6 +530,8 @@ class App:
             elif self.state == REVIEW:
                 if key == ord("b"):
                     self.state = BACKGD
+                elif key == ord("x"):
+                    self.state = CUT
                 elif key == ord("d"):
                     self.state = DRAW
                 elif key in (13, 10):
@@ -485,7 +562,7 @@ def main() -> int:
     ap.add_argument("inputs", nargs="+", help="image files and/or directories of scans")
     ap.add_argument("--out", default=None,
                     help="output directory (default: <first input dir>/crops)")
-    ap.add_argument("--tol", type=float, default=40,
+    ap.add_argument("--tol", type=float, default=10,
                     help="initial background color tolerance (default 40)")
     ap.add_argument("--max-display", type=int, default=1400,
                     help="max window dimension in pixels (default 1400)")
